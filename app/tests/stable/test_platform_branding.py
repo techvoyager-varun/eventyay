@@ -12,6 +12,7 @@ from django.test import RequestFactory, override_settings
 from django.urls import reverse
 from django.utils import translation
 from django_scopes import scope
+from hierarkey.proxy import HierarkeyProxy
 from i18nfield.strings import LazyI18nString
 from PIL import Image
 
@@ -282,50 +283,117 @@ def test_platform_icon_failed_persistence_retains_old_file_and_cleans_up_new_upl
     init_form.save()
 
     gs = GlobalSettingsObject()
-    original_path = gs.settings.get('platform_icon', as_type=str)[7:]
+    original_value = gs.settings.get('platform_icon', as_type=str)
+    original_path = original_value[7:]
 
+    # Failure AFTER platform_icon is written must roll back atomically and clean up the new upload
     replacement = SimpleUploadedFile('replacement.png', make_image_bytes('PNG'), content_type='image/png')
-    form = GlobalSettingsForm(data=base_global_settings_post_data(), files={'platform_icon': replacement})
+    form = GlobalSettingsForm(
+        data=base_global_settings_post_data(mail_from='updated@example.com', smtp_host='smtp2.example.com'),
+        files={'platform_icon': replacement},
+    )
     assert form.is_valid(), form.errors
 
+    original_set = HierarkeyProxy.set
+    icon_written = False
+
+    def fail_after_platform_icon(proxy, key, value):
+        nonlocal icon_written
+        if icon_written:
+            raise RuntimeError('Later setting write failed')
+        result = original_set(proxy, key, value)
+        if key == 'platform_icon':
+            icon_written = True
+        return result
+
     with (
-        patch('eventyay.base.forms.SettingsForm.save', side_effect=RuntimeError('DB write failed')),
-        pytest.raises(RuntimeError, match='DB write failed'),
+        patch.object(HierarkeyProxy, 'set', autospec=True, side_effect=fail_after_platform_icon),
+        pytest.raises(RuntimeError, match='Later setting write failed'),
     ):
         form.save()
 
+    assert icon_written is True
+    assert GlobalSettingsObject().settings.get('platform_icon', as_type=str) == original_value
     assert default_storage.exists(original_path)
     new_stored = form.cleaned_data['platform_icon'][7:]
     assert new_stored != original_path
     assert not default_storage.exists(new_stored)
 
+    # Failure during reset must also roll back and retain the existing icon file
+    reset_form = GlobalSettingsForm(
+        data=base_global_settings_post_data(**{'platform_icon-clear': 'on', 'region': 'US'})
+    )
+    assert reset_form.is_valid(), reset_form.errors
+    with (
+        patch.object(HierarkeyProxy, 'set', autospec=True, side_effect=RuntimeError('Reset write failed')),
+        pytest.raises(RuntimeError, match='Reset write failed'),
+    ):
+        reset_form.save()
+
+    assert GlobalSettingsObject().settings.get('platform_icon', as_type=str) == original_value
+    assert default_storage.exists(original_path)
+
 
 @pytest.mark.django_db
-def test_concurrent_locale_edits_merge_without_overwriting():
+def test_concurrent_locale_edits_merge_without_overwriting(client, staff_user):
+    start_staff_session(client, staff_user)
     gs = GlobalSettingsObject()
     gs.settings.set('platform_name', LazyI18nString({'en': 'Initial Name'}))
+    settings_url = reverse('eventyay_admin:admin.global.settings')
 
-    base_form = GlobalSettingsForm()
-    locales = list(base_form.fields['platform_name'].widget.enabled_locales)
+    def get_baseline() -> str:
+        resp = client.get(settings_url)
+        assert resp.status_code == 200
+        soup = BeautifulSoup(resp.content, 'html.parser')
+        baseline_input = soup.select_one('input[name="platform_name_baseline"]')
+        assert baseline_input is not None
+        return baseline_input['value']
+
+    # Admin A and Admin B both load the settings page before either saves
+    baseline_a = get_baseline()
+    baseline_b = get_baseline()
+
+    locales = list(GlobalSettingsForm().fields['platform_name'].widget.enabled_locales)
     en_key = f'platform_name_{locales.index("en")}'
     de_key = f'platform_name_{locales.index("de")}'
     fr_key = f'platform_name_{locales.index("fr")}'
 
-    # Two admins load forms from the same initial snapshot and edit different locales
-    form_a = GlobalSettingsForm(
-        data=base_global_settings_post_data(**{en_key: 'Initial Name', de_key: 'Deutscher Name'})
+    # Admin A saves German first
+    resp_a = client.post(
+        settings_url,
+        base_global_settings_post_data(
+            platform_name_baseline=baseline_a,
+            **{en_key: 'Initial Name', de_key: 'Deutscher Name'},
+        ),
     )
-    form_b = GlobalSettingsForm(
-        data=base_global_settings_post_data(**{en_key: 'Initial Name', fr_key: 'Nom Francais'})
-    )
-    assert form_a.is_valid(), form_a.errors
-    assert form_b.is_valid(), form_b.errors
+    assert resp_a.status_code == 302
+    assert get_platform_name(lang='de') == 'Deutscher Name'
 
-    form_a.save()
-    form_b.save()
+    # Admin B submits French after A saved, leaving German blank from B's earlier GET
+    resp_b = client.post(
+        settings_url,
+        base_global_settings_post_data(
+            platform_name_baseline=baseline_b,
+            **{en_key: 'Initial Name', de_key: '', fr_key: 'Nom Francais'},
+        ),
+    )
+    assert resp_b.status_code == 302
 
     assert get_platform_name(lang='en') == 'Initial Name'
     assert get_platform_name(lang='de') == 'Deutscher Name'
+    assert get_platform_name(lang='fr') == 'Nom Francais'
+
+    # Explicitly clearing a locale that was present in the page baseline still deletes it
+    baseline_c = get_baseline()
+    resp_c = client.post(
+        settings_url,
+        base_global_settings_post_data(
+            platform_name_baseline=baseline_c,
+            **{en_key: 'Initial Name', de_key: '', fr_key: 'Nom Francais'},
+        ),
+    )
+    assert resp_c.status_code == 302
+    assert get_platform_name(lang='de') == 'Initial Name'
     assert get_platform_name(lang='fr') == 'Nom Francais'
 
 

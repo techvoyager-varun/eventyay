@@ -1,3 +1,5 @@
+import io
+import json
 import logging
 import os
 from collections import OrderedDict
@@ -6,8 +8,10 @@ from typing import List, Union
 from django import forms
 from django.conf import settings
 from django.core.exceptions import ValidationError
+from django.core.files import File
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import UploadedFile
+from django.db import connection, transaction
 from django.utils.text import get_valid_filename
 from django.utils.translation import gettext_lazy as _
 from i18nfield.forms import I18nFormField, I18nTextInput
@@ -33,6 +37,7 @@ from eventyay.helpers.image_optimize import optimize_uploaded_image
 
 
 logger = logging.getLogger(__name__)
+PLATFORM_BRANDING_LOCK_ID = 829901
 
 
 class GlobalSettingsForm(SettingsForm):
@@ -129,6 +134,7 @@ class GlobalSettingsForm(SettingsForm):
             self.initial.get('platform_name')
         )
         self.initial_platform_name_translations = dict(existing_platform_translations)
+        self.platform_name_baseline_json = json.dumps(self.get_platform_name_baseline(), sort_keys=True)
         self.failed_image_uploads: list[str] = []
         self.initial['platform_name'] = (
             LazyI18nString(existing_platform_translations) if existing_platform_translations else None
@@ -751,18 +757,31 @@ class GlobalSettingsForm(SettingsForm):
 
         return data
 
+    def get_platform_name_baseline(self) -> dict[str, str]:
+        """Return the GET-time translation snapshot submitted with the form, falling back to initial state."""
+        if self.is_bound and 'platform_name_baseline' in self.data:
+            raw_baseline = self.data.get('platform_name_baseline')
+            if isinstance(raw_baseline, str) and raw_baseline.strip():
+                try:
+                    parsed = json.loads(raw_baseline)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return extract_platform_name_translations(parsed)
+        return dict(getattr(self, 'initial_platform_name_translations', {}))
+
     def merge_platform_name_translations(self) -> None:
         """Merge only per-locale edits from this submission into the latest stored translations."""
         if 'platform_name' not in self.cleaned_data:
             return
         submitted = extract_platform_name_translations(self.cleaned_data.get('platform_name'))
-        initial = getattr(self, 'initial_platform_name_translations', {})
+        baseline = self.get_platform_name_baseline()
         latest = extract_platform_name_translations(
-            GlobalSettingsObject().settings.get('platform_name', as_type=LazyI18nString)
+            self.obj.settings.get('platform_name', as_type=LazyI18nString)
         )
         merged = dict(latest)
-        for locale in set(initial) | set(submitted):
-            old_val = initial.get(locale)
+        for locale in set(baseline) | set(submitted):
+            old_val = baseline.get(locale)
             new_val = submitted.get(locale)
             if new_val == old_val:
                 continue
@@ -773,15 +792,13 @@ class GlobalSettingsForm(SettingsForm):
         self.cleaned_data['platform_name'] = LazyI18nString(merged) if merged else None
 
     def save(self):
-        self.merge_platform_name_translations()
         self.failed_image_uploads = []
         previous_files: dict[str, str] = {}
         saved_files: dict[str, str] = {}
+        cleared_image_fields: set[str] = set()
 
         for image_field in ('seo_social_image', 'platform_icon'):
-            current_value = self.obj.settings.get(image_field, as_type=str, default='') or ''
             new_value = self.cleaned_data.get(image_field)
-            current_file = get_file_url_path(current_value)
 
             if isinstance(new_value, UploadedFile):
                 safe_basename = get_valid_filename(os.path.basename(new_value.name or image_field)) or image_field
@@ -794,23 +811,37 @@ class GlobalSettingsForm(SettingsForm):
                 except OSError:
                     logger.exception('Could not store uploaded image for %s', image_field)
                     self.failed_image_uploads.append(image_field)
-                    self.cleaned_data[image_field] = current_value
+                    self.cleaned_data[image_field] = File(io.BytesIO())
                 else:
                     self.cleaned_data[image_field] = f'file://{saved_path}'
                     saved_files[image_field] = saved_path
-                    if current_file and current_file != saved_path:
-                        previous_files[image_field] = current_file
             elif new_value is False:
-                self.cleaned_data[image_field] = None
-                if current_file:
-                    previous_files[image_field] = current_file
+                cleared_image_fields.add(image_field)
+                # Keep HierarkeyForm.save() from deleting storage before the transaction commits.
+                self.cleaned_data[image_field] = File(io.BytesIO())
+            elif new_value is None:
+                self.cleaned_data[image_field] = File(io.BytesIO())
 
         persisted = False
         try:
-            result = super().save()
+            with transaction.atomic():
+                if connection.vendor == 'postgresql':
+                    with connection.cursor() as cursor:
+                        cursor.execute('SELECT pg_advisory_xact_lock(%s)', [PLATFORM_BRANDING_LOCK_ID])
+                self.obj.settings.flush()
+                self.merge_platform_name_translations()
+                for image_field in set(saved_files) | cleared_image_fields:
+                    current_value = self.obj.settings.get(image_field, as_type=str, default='') or ''
+                    current_file = get_file_url_path(current_value)
+                    if current_file and current_file != saved_files.get(image_field):
+                        previous_files[image_field] = current_file
+                result = super().save()
+                for image_field in cleared_image_fields:
+                    del self.obj.settings[image_field]
             persisted = True
         finally:
             if not persisted:
+                self.obj.settings.flush()
                 for image_field, saved_path in saved_files.items():
                     try:
                         default_storage.delete(saved_path)
@@ -818,6 +849,7 @@ class GlobalSettingsForm(SettingsForm):
                         logger.warning('Could not clean up unsaved image %s for %s', saved_path, image_field)
 
         fresh_settings = GlobalSettingsObject().settings
+        fresh_settings.flush()
         for image_field in set(previous_files) | set(saved_files):
             winning_raw = fresh_settings.get(image_field, as_type=str, default='') or ''
             winning_file = get_file_url_path(winning_raw)
